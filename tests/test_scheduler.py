@@ -376,9 +376,11 @@ async def test_scheduler_concurrency_pending_limit(
     task = asyncio.create_task(spawn())
     await asyncio.sleep(0)
 
-    assert len(scheduler) == 2
+    # The third spawn is suspended waiting for queue capacity; its job is
+    # already accepted and tracked as pending before entering the queue.
+    assert len(scheduler) == 3
     assert scheduler.active_count == 1
-    assert scheduler.pending_count == 1
+    assert scheduler.pending_count == 2
 
     for fut in futures:
         fut.set_result(None)

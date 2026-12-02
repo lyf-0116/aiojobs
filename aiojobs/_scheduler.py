@@ -29,10 +29,33 @@ _FutureLike = Union["asyncio.Future[_T]", Awaitable[_T]]
 ExceptionHandler = Callable[["Scheduler", Dict[str, Any]], None]
 
 
+class _PendingQueue(asyncio.Queue[Job[object]]):
+    """FIFO queue of accepted jobs that have not started yet.
+
+    Unlike :class:`asyncio.Queue`, an arbitrary not-yet-started job can be
+    removed (e.g. when it is closed before a slot frees up).
+    """
+
+    def discard(self, job: Job[object]) -> bool:
+        try:
+            self._queue.remove(job)  # type: ignore[attr-defined]
+        except ValueError:
+            return False
+        # Mirror get_nowait(): freeing a slot wakes one blocked submitter.
+        if self.maxsize > 0:
+            self._wakeup_next(self._putters)  # type: ignore[attr-defined]
+        return True
+
+    def cancel_putters(self) -> None:
+        for putter in tuple(self._putters):  # type: ignore[attr-defined]
+            putter.cancel()
+
+
 class Scheduler(Collection[Job[object]]):
 
     __slots__ = (
         "_jobs",
+        "_pending_jobs",
         "_shields",
         "_close_timeout",
         "_wait_timeout",
@@ -58,7 +81,11 @@ class Scheduler(Collection[Job[object]]):
                 f"A callable object or None is expected, got {exception_handler!r}"
             )
 
+        # ``_jobs`` holds started jobs; ``_pending_jobs`` holds every
+        # accepted but not started job, including one still blocked in
+        # ``_pending.put()`` before its queue entry exists.
         self._jobs: Set[Job[object]] = set()
+        self._pending_jobs: Set[Job[object]] = set()
         self._shields: Set[asyncio.Task[object]] = set()
         self._close_timeout = close_timeout
         self._wait_timeout = wait_timeout
@@ -70,17 +97,18 @@ class Scheduler(Collection[Job[object]]):
         self._failed_task: Optional[asyncio.Task[None]] = None
         if sys.version_info < (3, 10):
             self._failed_task = asyncio.create_task(self._wait_failed())
-        self._pending: asyncio.Queue[Job[object]] = asyncio.Queue(maxsize=pending_limit)
+        self._pending = _PendingQueue(maxsize=pending_limit)
         self._closed = False
 
     def __iter__(self) -> Iterator[Job[Any]]:
-        return iter(self._jobs)
+        yield from self._jobs
+        yield from self._pending_jobs
 
     def __len__(self) -> int:
-        return len(self._jobs)
+        return len(self._jobs) + len(self._pending_jobs)
 
     def __contains__(self, obj: object) -> bool:
-        return obj in self._jobs
+        return obj in self._jobs or obj in self._pending_jobs
 
     def __repr__(self) -> str:
         info = []
@@ -116,11 +144,11 @@ class Scheduler(Collection[Job[object]]):
 
     @property
     def active_count(self) -> int:
-        return len(self._jobs) - self._pending.qsize()
+        return len(self._jobs)
 
     @property
     def pending_count(self) -> int:
-        return self._pending.qsize()
+        return len(self._pending_jobs)
 
     @property
     def closed(self) -> bool:
@@ -137,17 +165,36 @@ class Scheduler(Collection[Job[object]]):
             if self._failed_task.get_loop() is not asyncio.get_running_loop():
                 raise RuntimeError(f"{self!r} is bound to a different event loop")
         job = Job(coro, self, name=name)
-        should_start = self._limit is None or self.active_count < self._limit
-        if should_start:
+        if self._limit is None or len(self._jobs) < self._limit:
             job._start()
-        else:
-            try:
-                # wait for free slot in queue
-                await self._pending.put(job)
-            except asyncio.CancelledError:
-                await job.close()
-                raise
-        self._jobs.add(job)
+            self._jobs.add(job)
+            return job
+
+        return await self._spawn_queued(job)
+
+    async def _spawn_queued(self, job: Job[_T]) -> Job[_T]:
+        # The job is accepted but cannot start yet. Register it before
+        # waiting on the queue so it is tracked even while suspended in
+        # Queue.put(); the queue itself only contains admitted entries.
+        self._pending_jobs.add(job)
+        try:
+            # wait for free slot in queue
+            await self._pending.put(job)
+        except asyncio.CancelledError:
+            self._pending_jobs.discard(job)
+            await job.close()
+            if self._closed:
+                raise RuntimeError("Scheduling a new job after closing") from None
+            raise
+        if self._closed:
+            # close() tore the scheduler down while this spawn was waiting;
+            # the job is closed by the scheduler's shutdown path.
+            self._pending_jobs.discard(job)
+            await job.close()
+            raise RuntimeError("Scheduling a new job after closing")
+        # The wakeup that admitted us may already have freed a slot; top up
+        # the started set without depending on done-callback ordering.
+        self._start_pending()
         return job
 
     def shield(self, arg: _FutureLike[_T]) -> "asyncio.Future[_T]":
@@ -191,9 +238,10 @@ class Scheduler(Collection[Job[object]]):
             timeout = self._wait_timeout
         with suppress(asyncio.TimeoutError):
             async with asyncio_timeout(timeout):
-                while self._jobs or self._shields:
+                while self._jobs or self._pending_jobs or self._shields:
+                    all_jobs = (*self._jobs, *self._pending_jobs)
                     gather = asyncio.gather(
-                        *(job._wait() for job in self._jobs),
+                        *(job._wait() for job in all_jobs),
                         *self._shields,
                         return_exceptions=True,
                     )
@@ -205,22 +253,30 @@ class Scheduler(Collection[Job[object]]):
             return
         self._closed = True  # prevent adding new jobs
 
-        jobs = self._jobs
-        if jobs or self._shields:
-            # cleanup pending queue
-            # all job will be started on closing
-            while not self._pending.empty():
-                self._pending.get_nowait()
+        # Snapshot both explicit sets: started jobs are cancelled through
+        # Job._close(), accepted-but-not-started jobs are closed the same
+        # way (Job._close() starts then cancels them so their coroutines
+        # are never left un-awaited).
+        jobs = list(self._jobs)
+        pending_jobs = list(self._pending_jobs)
+        if jobs or pending_jobs or self._shields:
+            # Unblock spawn() calls suspended while waiting for queue
+            # capacity; their spawn path reports the closed scheduler.
+            self._pending.cancel_putters()
 
             for f in self._shields:
                 f.cancel()
 
             await asyncio.gather(
-                *(job._close(self._close_timeout) for job in jobs),
+                *(job._close(self._close_timeout) for job in (*jobs, *pending_jobs)),
                 *(asyncio.wait_for(f, self._close_timeout) for f in self._shields),
                 return_exceptions=True,
             )
+            # Drop queue entries re-added by spawners waking during shutdown.
+            while not self._pending.empty():
+                self._pending.get_nowait()
             self._jobs.clear()
+            self._pending_jobs.clear()
         if self._failed_task is not None:
             self._failed_tasks.put_nowait(None)
             await self._failed_task
@@ -237,20 +293,28 @@ class Scheduler(Collection[Job[object]]):
 
     def _done(self, job: Job[object]) -> None:
         self._jobs.discard(job)
-        if not self.pending_count:
+        self._start_pending()
+
+    def _start_pending(self) -> None:
+        limit = self._limit
+        if self._closed or limit is None:
+            # Jobs are started immediately when the limit is disabled.
             return
-        # No pending jobs when limit is None
-        # Safe to subtract.
-        ntodo = self._limit - self.active_count  # type: ignore[operator]
-        i = 0
-        while i < ntodo:
-            if not self.pending_count:
+        while len(self._jobs) < limit:
+            try:
+                new_job = self._pending.get_nowait()
+            except asyncio.QueueEmpty:
                 return
-            new_job = self._pending.get_nowait()
+            self._pending_jobs.discard(new_job)
             if new_job.closed:
                 continue
+            self._jobs.add(new_job)
             new_job._start()
-            i += 1
+
+    def _discard_pending(self, job: Job[object]) -> None:
+        """Remove a job that never started from admission tracking."""
+        self._pending_jobs.discard(job)
+        self._pending.discard(job)
 
     async def _wait_failed(self) -> None:
         # a coroutine for waiting failed tasks

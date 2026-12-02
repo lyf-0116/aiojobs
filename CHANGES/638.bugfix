@@ -1,0 +1,8 @@
+Fixed a race where a ``spawn()`` call blocked while waiting for a full
+pending queue registered its job only after the wait finished, so
+``close()`` could leave the coroutine neither running nor cancelled.
+Accepted-but-not-started jobs are now tracked in an explicit set before
+queueing, ``close()`` shuts both started and pending jobs down, and closing
+a queued job removes its queue entry so the concurrency limit is preserved
+and ``pending_count`` stays accurate. Waiting on a pending job no longer
+lets a wait timeout cancel the shared startup future.
